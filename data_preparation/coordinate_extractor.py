@@ -31,7 +31,7 @@ class CoordinateExtractor:
         self.pose_indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 
     def extract_from_url(self, url: str, frame_skip: int = 2) -> dict:
-        """URL에서 직접 스트리밍하여 좌표 추출 (30fps로 고정)"""
+        """URL에서 직접 스트리밍하여 좌표 추출 (모든 프레임 처리)"""
         cap = cv2.VideoCapture(url)
 
         if not cap.isOpened():
@@ -40,12 +40,6 @@ class CoordinateExtractor:
         # 메타데이터
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         original_fps = cap.get(cv2.CAP_PROP_FPS)
-        target_fps = 30.0
-
-        # 원본 FPS에 따라 frame_skip 자동 조정
-        if original_fps > 30:
-            auto_skip = int(original_fps / target_fps)
-            frame_skip = max(frame_skip, auto_skip)
 
         frames_data = []
         frame_count = 0
@@ -56,25 +50,23 @@ class CoordinateExtractor:
             if not success:
                 break
 
-            if frame_count % frame_skip == 0:
-                coords = self._process_frame(frame)
-                if coords:
-                    frames_data.append(coords)
-                    extracted += 1
+            # 모든 프레임 처리 (frame_skip 로직 제거)
+            coords = self._process_frame(frame)
+            if coords:
+                frames_data.append(coords)
+                extracted += 1
 
             frame_count += 1
 
         cap.release()
-
-        actual_fps = (extracted / (total_frames / original_fps)) if total_frames > 0 else 0
 
         return {
             "keypoints": np.array(frames_data),
             "metadata": {
                 "total_frames": total_frames,
                 "original_fps": original_fps,
-                "actual_fps": actual_fps,
-                "frame_skip": frame_skip,
+                "actual_fps": original_fps,  # 모든 프레임을 처리하므로 원본 FPS와 동일
+                "frame_skip": 1,  # 프레임 스킵 없음을 의미
                 "extracted_frames": extracted
             }
         }
@@ -127,10 +119,10 @@ def get_videos_from_db(start_id=None, end_id=None, video_ids=None):
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             if video_ids:
                 placeholders = ','.join(['%s'] * len(video_ids))
-                query = f"SELECT id, title, video_url FROM sign_language_data WHERE id IN ({placeholders})"
+                query = f"SELECT id, gloss, url FROM sign WHERE id IN ({placeholders})"
                 cursor.execute(query, video_ids)
             elif start_id and end_id:
-                query = "SELECT id, title, video_url FROM sign_language_data WHERE id BETWEEN %s AND %s ORDER BY id"
+                query = "SELECT id, gloss, url FROM sign WHERE id BETWEEN %s AND %s ORDER BY id"
                 cursor.execute(query, (start_id, end_id))
             else:
                 raise ValueError("start_id/end_id 또는 video_ids를 지정해야 합니다")
@@ -189,8 +181,8 @@ def main(start_id=None, end_id=None, video_ids=None, frame_skip=2):
 
     for idx, video in enumerate(videos, 1):
         video_id = video['id']
-        title = video['title']
-        url = video['video_url']
+        title = video['gloss']
+        url = video['url']
 
         print(f"[{idx}/{len(videos)}] ID: {video_id}, 제목: {title}")
 
@@ -233,3 +225,4 @@ if __name__ == "__main__":
         print("사용법:")
         print("  범위 지정: python coordinate_extractor.py --start 1 --end 100")
         print("  특정 ID: python coordinate_extractor.py --ids 1,2,3,5,8")
+
