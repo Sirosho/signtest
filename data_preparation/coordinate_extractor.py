@@ -116,7 +116,7 @@ class CoordinateExtractor:
         }
 
     def _process_frame(self, frame: np.ndarray) -> list:
-        """단일 프레임 처리"""
+        """계층적 상대좌표: 손목 기준 손가락 + 어깨 기준 손목 위치"""
         image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         image_rgb.flags.writeable = False
         results = self.holistic.process(image_rgb)
@@ -124,24 +124,74 @@ class CoordinateExtractor:
         if not hasattr(results, 'pose_landmarks') or results.pose_landmarks is None:
             return []
 
+        pose_landmarks = results.pose_landmarks.landmark
+
+        # 🎯 어깨 중심점 계산 (전체 위치 기준)
+        left_shoulder = pose_landmarks[11]   # 왼쪽 어깨
+        right_shoulder = pose_landmarks[12]  # 오른쪽 어깨
+
+        shoulder_center_x = (left_shoulder.x + right_shoulder.x) / 2
+        shoulder_center_y = (left_shoulder.y + right_shoulder.y) / 2
+
+        # 어깨 너비로 스케일 정규화
+        shoulder_width = abs(right_shoulder.x - left_shoulder.x)
+        if shoulder_width < 0.05:
+            shoulder_width = 0.15
+
         keypoints = []
 
-        # Pose (15개)
+        # 1. Pose 상대좌표 (어깨 중심 기준, 기존 방식 유지)
         for idx in self.pose_indices:
-            lm = results.pose_landmarks.landmark[idx]
-            keypoints.append([float(lm.x), float(lm.y)])
+            lm = pose_landmarks[idx]
+            rel_x = (lm.x - shoulder_center_x) / shoulder_width
+            rel_y = (lm.y - shoulder_center_y) / shoulder_width
+            keypoints.append([rel_x, rel_y])
 
-        # Left Hand (21개)
+        # 🔥 2. 개선된 왼손 처리: 계층적 상대좌표
         if hasattr(results, 'left_hand_landmarks') and results.left_hand_landmarks:
-            for lm in results.left_hand_landmarks.landmark:
-                keypoints.append([float(lm.x), float(lm.y)])
+            hand_landmarks = results.left_hand_landmarks.landmark
+
+            # 손목 좌표 (0번 인덱스)
+            wrist = hand_landmarks[0]
+
+            # 손목 위치를 어깨 기준으로 정규화 (전체적인 위치)
+            wrist_rel_x = (wrist.x - shoulder_center_x) / shoulder_width - 0.5  # 왼손 편향
+            wrist_rel_y = (wrist.y - shoulder_center_y) / shoulder_width
+            keypoints.append([wrist_rel_x, wrist_rel_y])
+
+            # 손가락들은 손목 기준 상대좌표 (세밀한 모양 보존)
+            hand_scale = 0.3  # 손 크기 스케일 (조정 가능)
+            for i in range(1, 21):  # 1~20번 인덱스 (손목 제외한 손가락들)
+                finger_lm = hand_landmarks[i]
+
+                # 손목 기준 상대좌표로 손가락 모양 정확히 캐치
+                finger_rel_x = (finger_lm.x - wrist.x) / hand_scale
+                finger_rel_y = (finger_lm.y - wrist.y) / hand_scale
+                keypoints.append([finger_rel_x, finger_rel_y])
         else:
             keypoints.extend([[0.0, 0.0]] * 21)
 
-        # Right Hand (21개)
+        # 🔥 3. 개선된 오른손 처리: 계층적 상대좌표
         if hasattr(results, 'right_hand_landmarks') and results.right_hand_landmarks:
-            for lm in results.right_hand_landmarks.landmark:
-                keypoints.append([float(lm.x), float(lm.y)])
+            hand_landmarks = results.right_hand_landmarks.landmark
+
+            # 손목 좌표 (0번 인덱스)
+            wrist = hand_landmarks[0]
+
+            # 손목 위치를 어깨 기준으로 정규화 (전체적인 위치)
+            wrist_rel_x = (wrist.x - shoulder_center_x) / shoulder_width + 0.5  # 오른손 편향
+            wrist_rel_y = (wrist.y - shoulder_center_y) / shoulder_width
+            keypoints.append([wrist_rel_x, wrist_rel_y])
+
+            # 손가락들은 손목 기준 상대좌표 (세밀한 모양 보존)
+            hand_scale = 0.3  # 손 크기 스케일
+            for i in range(1, 21):  # 1~20번 인덱스 (손목 제외한 손가락들)
+                finger_lm = hand_landmarks[i]
+
+                # 손목 기준 상대좌표로 손가락 모양 정확히 캐치
+                finger_rel_x = (finger_lm.x - wrist.x) / hand_scale
+                finger_rel_y = (finger_lm.y - wrist.y) / hand_scale
+                keypoints.append([finger_rel_x, finger_rel_y])
         else:
             keypoints.extend([[0.0, 0.0]] * 21)
 
@@ -298,11 +348,11 @@ def main(start_id=None, end_id=None, video_ids=None, frame_skip=2, process_local
             # 좌표 추출
             if process_local:
                 # 로컬 파일에서 추출
-                result = extractor.extract_from_file(video['file_path'], frame_skip)
+                result = extractor.extract_from_file(video['file_path'])
             else:
                 # URL에서 추출
                 url = video['url']
-                result = extractor.extract_from_url(url, frame_skip)
+                result = extractor.extract_from_url(url)
 
             if len(result["keypoints"]) == 0:
                 print(f"  ✗ 실패: 좌표를 추출할 수 없음")
@@ -340,6 +390,6 @@ if __name__ == "__main__":
         main(start_id=args.start, end_id=args.end, frame_skip=args.skip)
     else:
         print("사용법:")
-        print("  범위 지정: python coordinate_extractor.py --start 1 --end 100")
-        print("  특정 ID: python coordinate_extractor.py --ids 1,2,3,5,8")
-        print("  로컬 영상: python coordinate_extractor.py --local")
+        print("  API 범위 지정: python coordinate_extractor.py --start 1 --end 100")
+        print("  API 특정 ID: python coordinate_extractor.py --ids 1,2,3,5,8")
+        print("  로컬 영상 (localvideo 디렉토리): python coordinate_extractor.py --local")
