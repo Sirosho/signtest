@@ -1,10 +1,10 @@
 """
 CNN-BiLSTM-Attention 모델 테스트 스크립트
-상대좌표 기반 모델로 수화 인식
+3D 상대좌표 기반 모델로 수화 인식 (학습 시와 동일한 좌표 추출 방식)
 
 사용법:
-python test_cnn_model.py --mode recognize --video localvideo/수학_01.MP4
-python test_cnn_model.py --mode quiz --video localvideo/미국_01.MP4 --answer "미국"
+python test_cnn_model.py --mode recognize --video test_videos/수학_01.MP4
+python test_cnn_model.py --mode quiz --video test_videos/미국_01.MP4 --answer "미국"
 """
 
 import torch
@@ -19,9 +19,9 @@ import pandas as pd
 
 
 class CNN_BiLSTM_Attention(nn.Module):
-    """간소화된 CNN-BiLSTM-Attention 모델 (테스트용)"""
+    """학습된 CNN-BiLSTM-Attention 모델과 동일한 구조"""
 
-    def __init__(self, input_size=114, num_classes=7,  # 5 → 7로 수정
+    def __init__(self, input_size=144, num_classes=7,  # 144차원 (48포인트 × 3D)
                  cnn_channels=[64, 128, 256],
                  lstm_hidden=128,
                  dropout=0.3):
@@ -36,7 +36,6 @@ class CNN_BiLSTM_Attention(nn.Module):
                 nn.Conv1d(in_channels, out_channels, kernel_size=3, padding=1),
                 nn.BatchNorm1d(out_channels),
                 nn.ReLU(),
-                # nn.MaxPool1d(2, padding=1),  # MaxPool 제거로 시간 해상도 보존
                 nn.Dropout(dropout * 0.5)
             ))
             in_channels = out_channels
@@ -113,11 +112,11 @@ class CNN_BiLSTM_Attention(nn.Module):
         # 📊 Classification
         output = self.classifier(context_vector)
 
-        return output, attn_weights.mean(dim=1), change_scores  # change_scores 추가
+        return output, attn_weights.mean(dim=1), change_scores
 
 
 class CoordinateExtractor:
-    """MediaPipe로 상대좌표 추출 (학습 시와 동일)"""
+    """학습 시와 동일한 3D 상대좌표 추출 방식"""
 
     def __init__(self):
         self.mp_holistic = mp.solutions.holistic
@@ -127,10 +126,11 @@ class CoordinateExtractor:
             min_detection_confidence=0.5,
             min_tracking_confidence=0.5
         )
-        self.pose_indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        # ✅ 학습 시와 동일한 Pose 인덱스 (상체 중심)
+        self.pose_indices = [11, 12, 13, 14, 15, 16]  # 어깨(11,12), 팔꿈치(13,14), 손목(15,16)
 
     def extract_from_video(self, video_path, max_frames=300):
-        """영상에서 상대좌표 추출"""
+        """영상에서 3D 상대좌표 추출 (학습 시와 동일)"""
         cap = cv2.VideoCapture(video_path)
 
         if not cap.isOpened():
@@ -140,7 +140,7 @@ class CoordinateExtractor:
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
         print(f"영상 FPS: {original_fps:.2f}, 총 프레임: {total_frames}")
-        print(f"상대좌표 추출 (최대 {max_frames}프레임)")
+        print(f"3D 상대좌표 추출 (최대 {max_frames}프레임)")
 
         keypoints_list = []
         frame_count = 0
@@ -165,7 +165,7 @@ class CoordinateExtractor:
 
         print(f"  완료! {len(keypoints_list)}프레임 추출")
 
-        # (frames, 57, 2) → (frames, 114)
+        # (frames, 48, 3) → (frames, 144)
         keypoints = np.array(keypoints_list)
         keypoints = keypoints.reshape(keypoints.shape[0], -1)
 
@@ -177,7 +177,7 @@ class CoordinateExtractor:
         return keypoints
 
     def _process_frame(self, frame):
-        """계층적 상대좌표 기반 프레임 처리 (학습 시와 동일)"""
+        """✅ 학습 시와 동일한 계층적 3D 상대좌표 처리"""
         image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         image_rgb.flags.writeable = False
         results = self.holistic.process(image_rgb)
@@ -187,80 +187,88 @@ class CoordinateExtractor:
 
         pose_landmarks = results.pose_landmarks.landmark
 
-        # 🎯 어깨 중심점 계산 (전체 위치 기준)
+        # 🎯 어깨 중심점 계산 (3D 전체 위치 기준)
         left_shoulder = pose_landmarks[11]   # 왼쪽 어깨
         right_shoulder = pose_landmarks[12]  # 오른쪽 어깨
 
         shoulder_center_x = (left_shoulder.x + right_shoulder.x) / 2
         shoulder_center_y = (left_shoulder.y + right_shoulder.y) / 2
+        shoulder_center_z = (left_shoulder.z + right_shoulder.z) / 2
 
-        # 어깨 너비로 스케일 정규화
-        shoulder_width = abs(right_shoulder.x - left_shoulder.x)
-        if shoulder_width < 0.05:
-            shoulder_width = 0.15
+        # ✅ 학습 시와 동일한 고정 정규화 스케일
+        normalization_scale = 0.3
 
         keypoints = []
 
-        # 1. Pose 상대좌표 (어깨 중심 기준)
+        # ✅ 1. Pose 3D 상대좌표 (어깨 중심 기준, 고정 스케일)
         for idx in self.pose_indices:
             lm = pose_landmarks[idx]
-            rel_x = (lm.x - shoulder_center_x) / shoulder_width
-            rel_y = (lm.y - shoulder_center_y) / shoulder_width
-            keypoints.append([rel_x, rel_y])
+            rel_x = (lm.x - shoulder_center_x) / normalization_scale
+            rel_y = (lm.y - shoulder_center_y) / normalization_scale
+            rel_z = (lm.z - shoulder_center_z) / normalization_scale
+            keypoints.append([rel_x, rel_y, rel_z])
 
-        # 🔥 2. 개선된 왼손 처리: 계층적 상대좌표
+        # ✅ 2. 왼손 3D 처리: 고정 스케일 + 계층적 상대좌표
         if hasattr(results, 'left_hand_landmarks') and results.left_hand_landmarks:
             hand_landmarks = results.left_hand_landmarks.landmark
 
             # 손목 좌표 (0번 인덱스)
             wrist = hand_landmarks[0]
 
-            # 손목 위치를 어깨 기준으로 정규화 (전체적인 위치)
-            wrist_rel_x = (wrist.x - shoulder_center_x) / shoulder_width - 0.5  # 왼손 편향
-            wrist_rel_y = (wrist.y - shoulder_center_y) / shoulder_width
-            keypoints.append([wrist_rel_x, wrist_rel_y])
+            # 손목 위치를 어깨 기준으로 정규화
+            wrist_rel_x = (wrist.x - shoulder_center_x) / normalization_scale
+            wrist_rel_y = (wrist.y - shoulder_center_y) / normalization_scale
+            wrist_rel_z = (wrist.z - shoulder_center_z) / normalization_scale
+            keypoints.append([wrist_rel_x, wrist_rel_y, wrist_rel_z])
 
-            # 손가락들은 손목 기준 상대좌표 (세밀한 모양 보존)
-            hand_scale = 0.3  # 손 크기 스케일 (조정 가능)
+            # 손가락 스케일을 Pose와 통일
+            hand_scale = normalization_scale  # 0.3으로 통일
+
+            # 손가락들은 손목 기준 3D 상대좌표
             for i in range(1, 21):  # 1~20번 인덱스 (손목 제외한 손가락들)
                 finger_lm = hand_landmarks[i]
 
-                # 손목 기준 상대좌표로 손가락 모양 정확히 캐치
                 finger_rel_x = (finger_lm.x - wrist.x) / hand_scale
                 finger_rel_y = (finger_lm.y - wrist.y) / hand_scale
-                keypoints.append([finger_rel_x, finger_rel_y])
+                finger_rel_z = (finger_lm.z - wrist.z) / hand_scale
+                keypoints.append([finger_rel_x, finger_rel_y, finger_rel_z])
         else:
-            keypoints.extend([[0.0, 0.0]] * 21)
+            # 손이 감지되지 않은 경우 3D 제로 패딩
+            keypoints.extend([[0.0, 0.0, 0.0]] * 21)
 
-        # 🔥 3. 개선된 오른손 처리: 계층적 상대좌표
+        # ✅ 3. 오른손 3D 처리: 고정 스케일 + 계층적 상대좌표
         if hasattr(results, 'right_hand_landmarks') and results.right_hand_landmarks:
             hand_landmarks = results.right_hand_landmarks.landmark
 
             # 손목 좌표 (0번 인덱스)
             wrist = hand_landmarks[0]
 
-            # 손목 위치를 어깨 기준으로 정규화 (전체적인 위치)
-            wrist_rel_x = (wrist.x - shoulder_center_x) / shoulder_width + 0.5  # 오른손 편향
-            wrist_rel_y = (wrist.y - shoulder_center_y) / shoulder_width
-            keypoints.append([wrist_rel_x, wrist_rel_y])
+            # 손목 위치를 어깨 기준으로 정규화
+            wrist_rel_x = (wrist.x - shoulder_center_x) / normalization_scale
+            wrist_rel_y = (wrist.y - shoulder_center_y) / normalization_scale
+            wrist_rel_z = (wrist.z - shoulder_center_z) / normalization_scale
+            keypoints.append([wrist_rel_x, wrist_rel_y, wrist_rel_z])
 
-            # 손가락들은 손목 기준 상대좌표 (세밀한 모양 보존)
-            hand_scale = 0.3  # 손 크기 스케일
+            # 손가락 스케일을 Pose와 통일
+            hand_scale = normalization_scale  # 0.3으로 통일
+
+            # 손가락들은 손목 기준 3D 상대좌표
             for i in range(1, 21):  # 1~20번 인덱스 (손목 제외한 손가락들)
                 finger_lm = hand_landmarks[i]
 
-                # 손목 기준 상대좌표로 손가락 모양 정확히 캐치
                 finger_rel_x = (finger_lm.x - wrist.x) / hand_scale
                 finger_rel_y = (finger_lm.y - wrist.y) / hand_scale
-                keypoints.append([finger_rel_x, finger_rel_y])
+                finger_rel_z = (finger_lm.z - wrist.z) / hand_scale
+                keypoints.append([finger_rel_x, finger_rel_y, finger_rel_z])
         else:
-            keypoints.extend([[0.0, 0.0]] * 21)
+            # 손이 감지되지 않은 경우 3D 제로 패딩
+            keypoints.extend([[0.0, 0.0, 0.0]] * 21)
 
         return keypoints
 
 
 class CNNPredictor:
-    """간소화된 CNN-BiLSTM-Attention 모델 예측기"""
+    """학습된 CNN-BiLSTM-Attention 모델 예측기"""
 
     def __init__(self, model_path, data_dir):
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -272,7 +280,7 @@ class CNNPredictor:
         config = checkpoint.get('config', {})
 
         self.model = CNN_BiLSTM_Attention(
-            input_size=114,
+            input_size=144,  # 3D 좌표 144차원
             num_classes=len(self.label_encoder.classes_),
             cnn_channels=config.get('cnn_channels', [64, 128, 256]),
             lstm_hidden=config.get('lstm_hidden', 128),
@@ -282,7 +290,7 @@ class CNNPredictor:
         self.model.load_state_dict(checkpoint['model_state_dict'])
         self.model.eval()
 
-        print(f"✅ 간소화된 CNN-BiLSTM-Attention 모델 로드 완료!")
+        print(f"✅ CNN-BiLSTM-Attention 모델 로드 완료!")
         print(f"📊 학습된 단어: {list(self.label_encoder.classes_)}")
 
     def recognize(self, keypoints, top_k=5):
@@ -346,7 +354,7 @@ class CNNPredictor:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="간소화된 CNN-BiLSTM-Attention 모델 테스트")
+    parser = argparse.ArgumentParser(description="CNN-BiLSTM-Attention 모델 테스트")
     parser.add_argument("--mode", type=str, required=True, choices=['recognize', 'quiz'],
                         help="recognize: 수화 인식 / quiz: 정답 확인")
     parser.add_argument("--video", type=str, required=True, help="테스트 영상 경로")
@@ -376,7 +384,7 @@ def main():
     print("=" * 60)
 
     # [1/3] 좌표 추출
-    print("\n[1/3] 상대좌표 추출 중...")
+    print("\n[1/3] 3D 상대좌표 추출 중...")
     extractor = CoordinateExtractor()
     try:
         keypoints = extractor.extract_from_video(args.video)
@@ -386,7 +394,7 @@ def main():
         return
 
     # [2/3] 모델 로드
-    print(f"\n[2/3] 간소화된 CNN-BiLSTM-Attention 모델 로딩 중...")
+    print(f"\n[2/3] CNN-BiLSTM-Attention 모델 로딩 중...")
     try:
         predictor = CNNPredictor(args.model, args.data_dir)
     except Exception as e:
@@ -401,7 +409,7 @@ def main():
         results, attention = predictor.recognize(keypoints, top_k=args.top_k)
 
         print("\n" + "=" * 60)
-        print(f"🎯 간소화된 CNN-BiLSTM-Attention 인식 결과")
+        print(f"🎯 CNN-BiLSTM-Attention 인식 결과")
         print("=" * 60)
 
         for i, (word, confidence, _) in enumerate(results, 1):

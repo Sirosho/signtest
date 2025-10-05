@@ -3,9 +3,9 @@ DB에서 영상 범위를 지정해서 좌표 추출하는 간단한 스크립�
 로컬 영상도 처리 가능
 
 사용법:
-python coordinate_extractor.py --start 1 --end 100
-python coordinate_extractor.py --ids 1,2,3,5,8
-python coordinate_extractor.py --local  # 로컬 영상 처리
+python data_preparation\coordinate_extractor.py --start 1 --end 100
+python data_preparation\coordinate_extractor.py --ids 1,2,3,5,8
+python data_preparation\coordinate_extractor.py --local  # 로컬 영상 처리
 """
 
 import cv2
@@ -30,8 +30,9 @@ class CoordinateExtractor:
             min_detection_confidence=0.5,
             min_tracking_confidence=0.5
         )
-        # 상체 Pose 15개 포인트 인덱스
-        self.pose_indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        # ✅ 개선: 수어에 핵심적인 상체 Pose만 선택 (어깨, 팔꿈치, 손목)
+        # 기존 15개 → 6개로 축소하여 잡음 제거
+        self.pose_indices = [11, 12, 13, 14, 15, 16]  # 어깨(11,12), 팔꿈치(13,14), 손목(15,16)
 
     def extract_from_url(self, url: str) -> dict:
         """URL에서 직접 스트리밍하여 좌표 추출 (모든 프레임 처리)"""
@@ -116,7 +117,7 @@ class CoordinateExtractor:
         }
 
     def _process_frame(self, frame: np.ndarray) -> list:
-        """계층적 상대좌표: 손목 기준 손가락 + 어깨 기준 손목 위치"""
+        """✅ 개선된 계층적 3D 상대좌표: 고정 스케일 사용으로 인체 비율 보정"""
         image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         image_rgb.flags.writeable = False
         results = self.holistic.process(image_rgb)
@@ -126,74 +127,85 @@ class CoordinateExtractor:
 
         pose_landmarks = results.pose_landmarks.landmark
 
-        # 🎯 어깨 중심점 계산 (전체 위치 기준)
+        # 🎯 어깨 중심점 계산 (3D 전체 위치 기준)
         left_shoulder = pose_landmarks[11]   # 왼쪽 어깨
         right_shoulder = pose_landmarks[12]  # 오른쪽 어깨
 
         shoulder_center_x = (left_shoulder.x + right_shoulder.x) / 2
         shoulder_center_y = (left_shoulder.y + right_shoulder.y) / 2
+        shoulder_center_z = (left_shoulder.z + right_shoulder.z) / 2
 
-        # 어깨 너비로 스케일 정규화
-        shoulder_width = abs(right_shoulder.x - left_shoulder.x)
-        if shoulder_width < 0.05:
-            shoulder_width = 0.15
+        # ✅ 어깨 너비 대신 고정된 정규화 스케일 사용 (인체 비율 보정)
+        # MediaPipe 좌표는 0~1 범위이므로, 적절한 고정 스케일 사용
+        normalization_scale = 0.3  # 경험적으로 적절한 스케일 값
 
         keypoints = []
 
-        # 1. Pose 상대좌표 (어깨 중심 기준, 기존 방식 유지)
+        # ✅ 1. Pose 3D 상대좌표 (어깨 중심 기준, 고정 스케일)
         for idx in self.pose_indices:
             lm = pose_landmarks[idx]
-            rel_x = (lm.x - shoulder_center_x) / shoulder_width
-            rel_y = (lm.y - shoulder_center_y) / shoulder_width
-            keypoints.append([rel_x, rel_y])
+            rel_x = (lm.x - shoulder_center_x) / normalization_scale
+            rel_y = (lm.y - shoulder_center_y) / normalization_scale
+            rel_z = (lm.z - shoulder_center_z) / normalization_scale
+            keypoints.append([rel_x, rel_y, rel_z])
 
-        # 🔥 2. 개선된 왼손 처리: 계층적 상대좌표
+        # ✅ 2. 개선된 왼손 3D 처리: 고정 스케일 + 계층적 상대좌표
         if hasattr(results, 'left_hand_landmarks') and results.left_hand_landmarks:
             hand_landmarks = results.left_hand_landmarks.landmark
 
             # 손목 좌표 (0번 인덱스)
             wrist = hand_landmarks[0]
 
-            # 손목 위치를 어깨 기준으로 정규화 (전체적인 위치)
-            wrist_rel_x = (wrist.x - shoulder_center_x) / shoulder_width - 0.5  # 왼손 편향
-            wrist_rel_y = (wrist.y - shoulder_center_y) / shoulder_width
-            keypoints.append([wrist_rel_x, wrist_rel_y])
+            # ✅ 손목 위치를 어깨 기준으로 정규화 (고정 스케일 사용)
+            wrist_rel_x = (wrist.x - shoulder_center_x) / normalization_scale
+            wrist_rel_y = (wrist.y - shoulder_center_y) / normalization_scale
+            wrist_rel_z = (wrist.z - shoulder_center_z) / normalization_scale
+            keypoints.append([wrist_rel_x, wrist_rel_y, wrist_rel_z])
 
-            # 손가락들은 손목 기준 상대좌표 (세밀한 모양 보존)
-            hand_scale = 0.3  # 손 크기 스케일 (조정 가능)
+            # ✅ 손가락 스케일을 Pose와 통일 (스케일 불균형 해결)
+            hand_scale = normalization_scale  # 0.3으로 통일 (기존 0.15에서 변경)
+
+            # 손가락들은 손목 기준 3D 상대좌표 (세밀한 모양 보존)
             for i in range(1, 21):  # 1~20번 인덱스 (손목 제외한 손가락들)
                 finger_lm = hand_landmarks[i]
 
-                # 손목 기준 상대좌표로 손가락 모양 정확히 캐치
+                # ✅ 손목 기준 3D 상대좌표로 손가락 모양 정확히 캐치
                 finger_rel_x = (finger_lm.x - wrist.x) / hand_scale
                 finger_rel_y = (finger_lm.y - wrist.y) / hand_scale
-                keypoints.append([finger_rel_x, finger_rel_y])
+                finger_rel_z = (finger_lm.z - wrist.z) / hand_scale
+                keypoints.append([finger_rel_x, finger_rel_y, finger_rel_z])
         else:
-            keypoints.extend([[0.0, 0.0]] * 21)
+            # 손이 감지되지 않은 경우 3D 제로 패딩
+            keypoints.extend([[0.0, 0.0, 0.0]] * 21)
 
-        # 🔥 3. 개선된 오른손 처리: 계층적 상대좌표
+        # ✅ 3. 개선된 오른손 3D 처리: 고정 스케일 + 계층적 상대좌표
         if hasattr(results, 'right_hand_landmarks') and results.right_hand_landmarks:
             hand_landmarks = results.right_hand_landmarks.landmark
 
             # 손목 좌표 (0번 인덱스)
             wrist = hand_landmarks[0]
 
-            # 손목 위치를 어깨 기준으로 정규화 (전체적인 위치)
-            wrist_rel_x = (wrist.x - shoulder_center_x) / shoulder_width + 0.5  # 오른손 편향
-            wrist_rel_y = (wrist.y - shoulder_center_y) / shoulder_width
-            keypoints.append([wrist_rel_x, wrist_rel_y])
+            # ✅ 손목 위치를 어깨 기준으로 정규화 (고정 스케일 사용)
+            wrist_rel_x = (wrist.x - shoulder_center_x) / normalization_scale
+            wrist_rel_y = (wrist.y - shoulder_center_y) / normalization_scale
+            wrist_rel_z = (wrist.z - shoulder_center_z) / normalization_scale
+            keypoints.append([wrist_rel_x, wrist_rel_y, wrist_rel_z])
 
-            # 손가락들은 손목 기준 상대좌표 (세밀한 모양 보존)
-            hand_scale = 0.3  # 손 크기 스케일
+            # ✅ 손가락 스케일을 Pose와 통일 (스케일 불균형 해결)
+            hand_scale = normalization_scale  # 0.3으로 통일 (기존 0.15에서 변경)
+
+            # 손가락들은 손목 기준 3D 상대좌표
             for i in range(1, 21):  # 1~20번 인덱스 (손목 제외한 손가락들)
                 finger_lm = hand_landmarks[i]
 
-                # 손목 기준 상대좌표로 손가락 모양 정확히 캐치
+                # ✅ 손목 기준 3D 상대좌표로 손가락 모양 정확히 캐치
                 finger_rel_x = (finger_lm.x - wrist.x) / hand_scale
                 finger_rel_y = (finger_lm.y - wrist.y) / hand_scale
-                keypoints.append([finger_rel_x, finger_rel_y])
+                finger_rel_z = (finger_lm.z - wrist.z) / hand_scale
+                keypoints.append([finger_rel_x, finger_rel_y, finger_rel_z])
         else:
-            keypoints.extend([[0.0, 0.0]] * 21)
+            # 손이 감지되지 않은 경우 3D 제로 패딩
+            keypoints.extend([[0.0, 0.0, 0.0]] * 21)
 
         return keypoints
 

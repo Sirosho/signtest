@@ -74,7 +74,7 @@ class SignDataset(Dataset):
         video_id = row['id']
         keypoints = np.load(self.data_dir / f"{video_id}_keypoints.npy")
 
-        # (frames, 57, 2) → (frames, 114)
+        # ✅ (frames, 48, 3) → (frames, 144) - 3D 좌표 대응
         keypoints = keypoints.reshape(keypoints.shape[0], -1)
 
         # 패딩/자르기
@@ -320,7 +320,7 @@ def main(args):
 
     # 모델
     model = CNN_BiLSTM_Attention(
-        input_size=114,
+        input_size=144,  # ✅ 48개 랜드마크 × 3D = 144차원으로 수정
         num_classes=num_classes,
         cnn_channels=args.cnn_channels,
         lstm_hidden=args.lstm_hidden,
@@ -328,19 +328,22 @@ def main(args):
     ).to(device)
 
     total_params = sum(p.numel() for p in model.parameters())
-    print(f"\n🧠 간소화된 CNN-BiLSTM-Attention 모델:")
+    print(f"\n🧠 개선된 CNN-BiLSTM-Attention 모델 (3D 좌표 대응):")
+    print(f"  - 입력 차원: 144 (48개 랜드마크 × 3D)")
     print(f"  - 파라미터: {total_params:,}개 ({total_params/1e6:.1f}M)")
     print(f"  - CNN 채널: {args.cnn_channels}")
     print(f"  - LSTM Hidden: {args.lstm_hidden}")
+    print(f"  - Dropout: {args.dropout} (과적합 방지 강화)")
+    print(f"  - Weight Decay: {args.weight_decay} (L2 정규화)")
     print(f"  - Max Frames: {args.max_frames}")
 
-    # Loss & Optimizer
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
+    # ✅ Loss & Optimizer (Label Smoothing으로 과적합 방지 강화)
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.15)  # 0.1 → 0.15로 증가
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.lr,
-        weight_decay=args.weight_decay
+        weight_decay=args.weight_decay  # 강화된 L2 정규화
     )
 
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -447,13 +450,13 @@ if __name__ == "__main__":
     # 모델 하이퍼파라미터
     parser.add_argument("--cnn_channels", type=int, nargs='+', default=[64, 128, 256])
     parser.add_argument("--lstm_hidden", type=int, default=128)
-    parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--dropout", type=float, default=0.4)  # ✅ 0.3 → 0.4로 강화
 
     # 학습
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=0.001)
-    parser.add_argument("--weight_decay", type=float, default=0.01)
+    parser.add_argument("--weight_decay", type=float, default=0.05)  # ✅ 0.01 → 0.05로 강화
     parser.add_argument("--patience", type=int, default=8)
 
     # 시스템
