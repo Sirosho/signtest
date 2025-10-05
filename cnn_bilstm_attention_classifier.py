@@ -108,7 +108,7 @@ class CNN_BiLSTM_Attention(nn.Module):
                 nn.Conv1d(in_channels, out_channels, kernel_size=3, padding=1),
                 nn.BatchNorm1d(out_channels),
                 nn.ReLU(),
-                nn.MaxPool1d(2, padding=1),
+                # nn.MaxPool1d(2, padding=1),  # MaxPool 제거로 시간 해상도 보존
                 nn.Dropout(dropout * 0.5)
             ))
             in_channels = out_channels

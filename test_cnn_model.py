@@ -21,7 +21,7 @@ import pandas as pd
 class CNN_BiLSTM_Attention(nn.Module):
     """간소화된 CNN-BiLSTM-Attention 모델 (테스트용)"""
 
-    def __init__(self, input_size=114, num_classes=5,
+    def __init__(self, input_size=114, num_classes=7,  # 5 → 7로 수정
                  cnn_channels=[64, 128, 256],
                  lstm_hidden=128,
                  dropout=0.3):
@@ -36,7 +36,7 @@ class CNN_BiLSTM_Attention(nn.Module):
                 nn.Conv1d(in_channels, out_channels, kernel_size=3, padding=1),
                 nn.BatchNorm1d(out_channels),
                 nn.ReLU(),
-                nn.MaxPool1d(2, padding=1),
+                # nn.MaxPool1d(2, padding=1),  # MaxPool 제거로 시간 해상도 보존
                 nn.Dropout(dropout * 0.5)
             ))
             in_channels = out_channels
@@ -86,34 +86,34 @@ class CNN_BiLSTM_Attention(nn.Module):
         batch_size, seq_len, features = x.size()
 
         # 🔥 1D-CNN: 지역적 패턴 추출
-        x_cnn = x.transpose(1, 2)
+        x_cnn = x.transpose(1, 2)  # (batch, features, seq_len)
 
         for conv_layer in self.conv_layers:
             x_cnn = conv_layer(x_cnn)
 
-        x_cnn = x_cnn.transpose(1, 2)
+        x_cnn = x_cnn.transpose(1, 2)  # (batch, reduced_seq_len, channels)
 
         # 🔄 Bi-LSTM: 시간적 의존성 학습
-        lstm_out, _ = self.lstm(x_cnn)
+        lstm_out, _ = self.lstm(x_cnn)  # (batch, seq_len, hidden*2)
         lstm_out = self.layer_norm(lstm_out)
 
         # 🔍 동작 변화점 탐지 (LSTM 출력에서)
-        change_scores = self.change_detector(lstm_out).squeeze(-1)
+        change_scores = self.change_detector(lstm_out).squeeze(-1)  # (batch, seq_len)
 
         # 🎯 Multi-Head Attention with 동작 변화점 가중치
         attn_out, attn_weights = self.attention(lstm_out, lstm_out, lstm_out)
 
         # 변화점 가중치 적용
-        change_weights = change_scores.unsqueeze(-1) * self.temporal_weight
-        weighted_attn = attn_out * (1 + change_weights)
+        change_weights = change_scores.unsqueeze(-1) * self.temporal_weight  # (batch, seq_len, 1)
+        weighted_attn = attn_out * (1 + change_weights)  # 변화점에서 강화
 
         # Global Average Pooling
-        context_vector = weighted_attn.mean(dim=1)
+        context_vector = weighted_attn.mean(dim=1)  # (batch, hidden*2)
 
         # 📊 Classification
         output = self.classifier(context_vector)
 
-        return output, attn_weights.mean(dim=1)
+        return output, attn_weights.mean(dim=1), change_scores  # change_scores 추가
 
 
 class CoordinateExtractor:
@@ -177,7 +177,7 @@ class CoordinateExtractor:
         return keypoints
 
     def _process_frame(self, frame):
-        """상대좌표 기반 프레임 처리 (학습 시와 동일)"""
+        """계층적 상대좌표 기반 프레임 처리 (학습 시와 동일)"""
         image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         image_rgb.flags.writeable = False
         results = self.holistic.process(image_rgb)
@@ -187,43 +187,72 @@ class CoordinateExtractor:
 
         pose_landmarks = results.pose_landmarks.landmark
 
-        # 어깨 기준점
-        left_shoulder = pose_landmarks[11]
-        right_shoulder = pose_landmarks[12]
+        # 🎯 어깨 중심점 계산 (전체 위치 기준)
+        left_shoulder = pose_landmarks[11]   # 왼쪽 어깨
+        right_shoulder = pose_landmarks[12]  # 오른쪽 어깨
 
         shoulder_center_x = (left_shoulder.x + right_shoulder.x) / 2
         shoulder_center_y = (left_shoulder.y + right_shoulder.y) / 2
 
+        # 어깨 너비로 스케일 정규화
         shoulder_width = abs(right_shoulder.x - left_shoulder.x)
         if shoulder_width < 0.05:
             shoulder_width = 0.15
 
         keypoints = []
 
-        # 1. Pose 상대좌표
+        # 1. Pose 상대좌표 (어깨 중심 기준)
         for idx in self.pose_indices:
             lm = pose_landmarks[idx]
             rel_x = (lm.x - shoulder_center_x) / shoulder_width
             rel_y = (lm.y - shoulder_center_y) / shoulder_width
             keypoints.append([rel_x, rel_y])
 
-        # 2. Left Hand (좌측 편향)
+        # 🔥 2. 개선된 왼손 처리: 계층적 상대좌표
         if hasattr(results, 'left_hand_landmarks') and results.left_hand_landmarks:
-            for lm in results.left_hand_landmarks.landmark:
-                rel_x = (lm.x - shoulder_center_x) / shoulder_width
-                rel_y = (lm.y - shoulder_center_y) / shoulder_width
-                rel_x_with_bias = rel_x - 0.5  # 왼손 편향
-                keypoints.append([rel_x_with_bias, rel_y])
+            hand_landmarks = results.left_hand_landmarks.landmark
+
+            # 손목 좌표 (0번 인덱스)
+            wrist = hand_landmarks[0]
+
+            # 손목 위치를 어깨 기준으로 정규화 (전체적인 위치)
+            wrist_rel_x = (wrist.x - shoulder_center_x) / shoulder_width - 0.5  # 왼손 편향
+            wrist_rel_y = (wrist.y - shoulder_center_y) / shoulder_width
+            keypoints.append([wrist_rel_x, wrist_rel_y])
+
+            # 손가락들은 손목 기준 상대좌표 (세밀한 모양 보존)
+            hand_scale = 0.3  # 손 크기 스케일 (조정 가능)
+            for i in range(1, 21):  # 1~20번 인덱스 (손목 제외한 손가락들)
+                finger_lm = hand_landmarks[i]
+
+                # 손목 기준 상대좌표로 손가락 모양 정확히 캐치
+                finger_rel_x = (finger_lm.x - wrist.x) / hand_scale
+                finger_rel_y = (finger_lm.y - wrist.y) / hand_scale
+                keypoints.append([finger_rel_x, finger_rel_y])
         else:
             keypoints.extend([[0.0, 0.0]] * 21)
 
-        # 3. Right Hand (우측 편향)
+        # 🔥 3. 개선된 오른손 처리: 계층적 상대좌표
         if hasattr(results, 'right_hand_landmarks') and results.right_hand_landmarks:
-            for lm in results.right_hand_landmarks.landmark:
-                rel_x = (lm.x - shoulder_center_x) / shoulder_width
-                rel_y = (lm.y - shoulder_center_y) / shoulder_width
-                rel_x_with_bias = rel_x + 0.5  # 오른손 편향
-                keypoints.append([rel_x_with_bias, rel_y])
+            hand_landmarks = results.right_hand_landmarks.landmark
+
+            # 손목 좌표 (0번 인덱스)
+            wrist = hand_landmarks[0]
+
+            # 손목 위치를 어깨 기준으로 정규화 (전체적인 위치)
+            wrist_rel_x = (wrist.x - shoulder_center_x) / shoulder_width + 0.5  # 오른손 편향
+            wrist_rel_y = (wrist.y - shoulder_center_y) / shoulder_width
+            keypoints.append([wrist_rel_x, wrist_rel_y])
+
+            # 손가락들은 손목 기준 상대좌표 (세밀한 모양 보존)
+            hand_scale = 0.3  # 손 크기 스케일
+            for i in range(1, 21):  # 1~20번 인덱스 (손목 제외한 손가락들)
+                finger_lm = hand_landmarks[i]
+
+                # 손목 기준 상대좌표로 손가락 모양 정확히 캐치
+                finger_rel_x = (finger_lm.x - wrist.x) / hand_scale
+                finger_rel_y = (finger_lm.y - wrist.y) / hand_scale
+                keypoints.append([finger_rel_x, finger_rel_y])
         else:
             keypoints.extend([[0.0, 0.0]] * 21)
 
@@ -268,7 +297,7 @@ class CNNPredictor:
         # 예측
         with torch.no_grad():
             tensor = torch.FloatTensor(keypoints).unsqueeze(0).to(self.device)
-            outputs, attention_weights = self.model(tensor)
+            outputs, attention_weights, change_scores = self.model(tensor)
             probabilities = torch.softmax(outputs, dim=1)[0]
 
         # 결과 정리
