@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from pathlib import Path
 from tqdm import tqdm
+from sklearn.preprocessing import LabelEncoder
 import random
 from augmentation import SignAugmentation
 import argparse
@@ -242,10 +243,11 @@ def main(args):
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.5)
 
     # 학습
-    print(f"\n🚀 학습 시작 ({args.epochs} 에포크)")
+    print(f"\n🚀 학습 시작 ({args.epochs} 에포크, Early Stopping: {args.patience})")
     print("="*60)
 
     best_loss = float('inf')
+    patience_counter = 0  # Early Stopping 카운터
     history = []
 
     output_dir = Path(args.output_dir)
@@ -272,9 +274,10 @@ def main(args):
             'margin_gap': margin_gap
         })
 
-        # 최고 모델 저장
+        # 최고 모델 저장 및 Early Stopping 체크
         if loss < best_loss:
             best_loss = loss
+            patience_counter = 0  # 개선되면 카운터 리셋
             torch.save({
                 'epoch': epoch,
                 'model_state_dict': model.state_dict(),
@@ -284,6 +287,15 @@ def main(args):
                 'config': vars(args)
             }, output_dir / 'metric_model.pth')
             print(f"  ✅ 최고 모델 저장!")
+        else:
+            patience_counter += 1
+            print(f"  📊 개선 없음 ({patience_counter}/{args.patience})")
+
+            # Early Stopping 체크
+            if patience_counter >= args.patience:
+                print(f"\n⏹️  Early Stopping! {args.patience} 에포크 동안 개선 없음")
+                print(f"  최고 성능: Loss {best_loss:.4f}")
+                break
 
     # 학습 기록 저장 (CSV)
     history_df = pd.DataFrame(history)
@@ -300,20 +312,21 @@ if __name__ == "__main__":
 
     # 데이터
     parser.add_argument("--data_dir", type=str, default="coordinates_output")
-    parser.add_argument("--max_frames", type=int, default=150)
+    parser.add_argument("--max_frames", type=int, default=300)  # 220 → 300으로 증가 (100% 커버)
     parser.add_argument("--augment", type=bool, default=True)
 
     # 모델
     parser.add_argument("--hidden_size", type=int, default=256)
-    parser.add_argument("--embedding_size", type=int, default=128)
+    parser.add_argument("--embedding_size", type=int, default=256)  # 128 → 256으로 증가
     parser.add_argument("--num_layers", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.3)
 
     # 학습
-    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch_size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=0.001)
-    parser.add_argument("--margin", type=float, default=0.5)
+    parser.add_argument("--margin", type=float, default=0.8)  # 0.5 → 0.8로 증가
+    parser.add_argument("--patience", type=int, default=5)  # Early Stopping 추가
 
     # 시스템
     parser.add_argument("--num_workers", type=int, default=8)

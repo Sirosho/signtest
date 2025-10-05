@@ -20,7 +20,7 @@ import pandas as pd
 class EmbeddingNet(nn.Module):
     """Bi-LSTM + Attention (학습 시와 동일)"""
 
-    def __init__(self, input_size=114, hidden_size=256, embedding_size=128, num_layers=2, dropout=0.3):
+    def __init__(self, input_size=114, hidden_size=256, embedding_size=256, num_layers=2, dropout=0.3):  # 128 → 256
         super().__init__()
 
         self.lstm = nn.LSTM(
@@ -67,38 +67,36 @@ class CoordinateExtractor:
         )
         self.pose_indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 
-    def extract_from_video(self, video_path, max_frames=150):
-        """영상에서 좌표 추출 (FPS 자동 조정)"""
+    def extract_from_video(self, video_path, max_frames=300):  # 220 → 300으로 증가
+        """영상에서 좌표 추출 (모든 프레임 처리)"""
         cap = cv2.VideoCapture(video_path)
 
         if not cap.isOpened():
             raise ValueError(f"영상을 열 수 없습니다: {video_path}")
 
-        # FPS 확인 및 frame_skip 자동 계산
+        # FPS 정보 출력 (참고용)
         original_fps = cap.get(cv2.CAP_PROP_FPS)
-        target_fps = 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-        # 반올림하여 frame_skip 계산
-        frame_skip = max(1, round(original_fps / target_fps))
-
-        print(f"영상 FPS: {original_fps:.2f}, frame_skip: {frame_skip}, 목표: ~{target_fps}fps")
+        print(f"영상 FPS: {original_fps:.2f}, 총 프레임: {total_frames}")
+        print(f"모든 프레임 처리 (최대 {max_frames}프레임)")
 
         keypoints_list = []
         frame_count = 0
 
-        print(f"영상 처리 중... (최대 {max_frames}프레임)")
+        print(f"영상 처리 중...")
 
         while len(keypoints_list) < max_frames:
             success, frame = cap.read()
             if not success:
                 break
 
-            if frame_count % frame_skip == 0:
-                keypoints = self._process_frame(frame)
-                if keypoints is not None:
-                    keypoints_list.append(keypoints)
-                    if len(keypoints_list) % 10 == 0:
-                        print(f"  진행: {len(keypoints_list)}/{max_frames}")
+            # 모든 프레임 처리 (frame_skip 제거)
+            keypoints = self._process_frame(frame)
+            if keypoints is not None:
+                keypoints_list.append(keypoints)
+                if len(keypoints_list) % 10 == 0:
+                    print(f"  진행: {len(keypoints_list)}/{max_frames}")
 
             frame_count += 1
 
@@ -107,8 +105,7 @@ class CoordinateExtractor:
         if len(keypoints_list) == 0:
             raise ValueError("좌표를 추출할 수 없습니다. 사람이 감지되지 않았습니다.")
 
-        actual_fps = len(keypoints_list) / (frame_count / original_fps) if frame_count > 0 else 0
-        print(f"  완료! 총 {frame_count}프레임 중 {len(keypoints_list)}프레임 추출 (실제 {actual_fps:.1f}fps)")
+        print(f"  완료! 총 {frame_count}프레임 중 {len(keypoints_list)}프레임 추출")
 
         # (frames, 57, 2) → (frames, 114)
         keypoints = np.array(keypoints_list)
@@ -199,12 +196,12 @@ class MetricPredictor:
                 keypoints = np.load(self.data_dir / f"{video_id}_keypoints.npy")
                 keypoints = keypoints.reshape(keypoints.shape[0], -1)
 
-                # 패딩
-                if keypoints.shape[0] < 150:
-                    pad_size = 150 - keypoints.shape[0]
+                # 패딩 (220 → 300으로 수정)
+                if keypoints.shape[0] < 300:
+                    pad_size = 300 - keypoints.shape[0]
                     keypoints = np.vstack([keypoints, np.zeros((pad_size, keypoints.shape[1]))])
                 else:
-                    keypoints = keypoints[:150]
+                    keypoints = keypoints[:300]
 
                 # 임베딩
                 tensor = torch.FloatTensor(keypoints).unsqueeze(0).to(self.device)
@@ -216,12 +213,12 @@ class MetricPredictor:
 
     def recognize(self, keypoints, top_k=5):
         """수어 인식 (Top-K)"""
-        # 전처리
-        if keypoints.shape[0] < 150:
-            pad_size = 150 - keypoints.shape[0]
+        # 전처리 (220 → 300으로 수정)
+        if keypoints.shape[0] < 300:
+            pad_size = 300 - keypoints.shape[0]
             keypoints = np.vstack([keypoints, np.zeros((pad_size, keypoints.shape[1]))])
         else:
-            keypoints = keypoints[:150]
+            keypoints = keypoints[:300]
 
         # 임베딩 추출
         with torch.no_grad():
@@ -253,12 +250,12 @@ class MetricPredictor:
                 "available_words": list(self.answer_embeddings.keys())[:10]
             }
 
-        # 전처리
-        if keypoints.shape[0] < 150:
-            pad_size = 150 - keypoints.shape[0]
+        # 전처리 (220 → 300으로 수정)
+        if keypoints.shape[0] < 300:
+            pad_size = 300 - keypoints.shape[0]
             keypoints = np.vstack([keypoints, np.zeros((pad_size, keypoints.shape[1]))])
         else:
-            keypoints = keypoints[:150]
+            keypoints = keypoints[:300]
 
         # 임베딩
         with torch.no_grad():
