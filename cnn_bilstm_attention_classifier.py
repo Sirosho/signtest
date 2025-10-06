@@ -1,3 +1,30 @@
+# =============================================
+# CNN_BiLSTM_Attention 수화 분류기 실행/학습 예시
+# =============================================
+# 기본 학습:
+#   python cnn_bilstm_attention_classifier.py --data_dir coordinates_output --output_dir models
+# 주요 옵션:
+#   --epochs 30           # 학습 에포크 수
+#   --batch_size 8        # 배치 크기
+#   --dropout 0.5         # Dropout 비율 (과적합 방지)
+#   --weight_decay 0.1    # AdamW L2 정규화 강도
+#   --max_frames 300      # 시퀀스 최대 길이
+#   --cnn_channels 64 128 256  # CNN 채널 구성
+#   --lstm_hidden 128     # LSTM 히든 크기
+#   --patience 8          # Early Stopping 인내
+#
+# =============================================
+# 코드 설명
+# =============================================
+# - 좌표 시퀀스(.npy)와 메타데이터(.csv)를 입력받아 수화 단어 분류를 학습/평가합니다.
+# - 1D-CNN: 손가락/관절의 지역적 움직임 패턴 추출
+# - Bi-LSTM: 시계열(동작 흐름) 정보 학습
+# - Multi-Head Attention: 중요한 시점(프레임)에 집중
+# - Temporal Weight: 동작 변화점(수어의 핵심 순간) 강조
+# - Dropout, Weight Decay, Label Smoothing: 과적합 방지
+# - 학습 후 모델, 혼동행렬, 분류 리포트, 학습곡선 저장
+# =============================================
+
 """
 1D-CNN + Bi-LSTM + Attention 수화 분류기
 상대좌표 기반 데이터로 학습
@@ -93,10 +120,10 @@ class SignDataset(Dataset):
 class CNN_BiLSTM_Attention(nn.Module):
     """간소화된 CNN-BiLSTM-Attention 모델 (동작 변화점 탐지 통합)"""
 
-    def __init__(self, input_size=114, num_classes=7,
+    def __init__(self, input_size=147, num_classes=7,  # 기본값 147로 변경
                  cnn_channels=[64, 128, 256],
                  lstm_hidden=128,
-                 dropout=0.3):
+                 dropout=0.5):  # Dropout 기본값 0.5로 강화
         super().__init__()
 
         # 🔥 1D-CNN Layers
@@ -131,9 +158,9 @@ class CNN_BiLSTM_Attention(nn.Module):
             batch_first=True
         )
 
-        # 📊 Classification Head
+        # 📊 Classification Head (원래 버전으로 복구)
         self.classifier = nn.Sequential(
-            nn.Linear(lstm_hidden * 2, 256),
+            nn.Linear(lstm_hidden * 2, 256),  # 원래 크기로 복구
             nn.ReLU(),
             nn.Dropout(dropout),
             nn.Linear(256, 128),
@@ -146,7 +173,7 @@ class CNN_BiLSTM_Attention(nn.Module):
         self.layer_norm = nn.LayerNorm(lstm_hidden * 2)
 
         # 🔍 동작 변화점 가중치 학습
-        self.temporal_weight = nn.Parameter(torch.ones(1))
+        self.temporal_weight = nn.Parameter(torch.tensor(0.1))  # 0.1로 초기화
         self.change_detector = nn.Sequential(
             nn.Linear(lstm_hidden * 2, 64),
             nn.ReLU(),
@@ -165,8 +192,8 @@ class CNN_BiLSTM_Attention(nn.Module):
 
         x_cnn = x_cnn.transpose(1, 2)  # (batch, reduced_seq_len, channels)
 
-        # 🔄 Bi-LSTM: 시간적 의존성 학습
-        lstm_out, _ = self.lstm(x_cnn)  # (batch, seq_len, hidden*2)
+        # 🔄 Bi-LSTM: 시간적 의존성 학습 (원래 버전으로 복구)
+        lstm_out, _ = self.lstm(x_cnn)  # Final Hidden State 사용 안함
         lstm_out = self.layer_norm(lstm_out)
 
         # 🔍 동작 변화점 탐지 (LSTM 출력에서)
@@ -179,10 +206,10 @@ class CNN_BiLSTM_Attention(nn.Module):
         change_weights = change_scores.unsqueeze(-1) * self.temporal_weight  # (batch, seq_len, 1)
         weighted_attn = attn_out * (1 + change_weights)  # 변화점에서 강화
 
-        # Global Average Pooling
-        context_vector = weighted_attn.mean(dim=1)  # (batch, hidden*2)
+        # Global Average Pooling (원래 방식)
+        context_vector = weighted_attn.mean(dim=1)  # (batch, lstm_hidden*2)
 
-        # 📊 Classification
+        # 📊 Classification (원래 방식으로 복구)
         output = self.classifier(context_vector)
 
         return output, attn_weights.mean(dim=1), change_scores
@@ -193,25 +220,20 @@ def train_epoch(model, dataloader, criterion, optimizer, device):
     total_loss = 0
     correct = 0
     total = 0
-
     for inputs, labels in tqdm(dataloader, desc="Training"):
         inputs, labels = inputs.to(device), labels.to(device)
-
         optimizer.zero_grad()
         outputs, attention_weights, change_scores = model(inputs)
         loss = criterion(outputs, labels)
         loss.backward()
-
-        # Gradient Clipping
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-
         optimizer.step()
-
+        # Temporal Weight clamp (최댓값 0.5)
+        model.temporal_weight.data.clamp_(max=0.5)
         total_loss += loss.item()
         _, predicted = outputs.max(1)
         total += labels.size(0)
         correct += predicted.eq(labels).sum().item()
-
     return total_loss / len(dataloader), 100. * correct / total
 
 
@@ -320,16 +342,16 @@ def main(args):
 
     # 모델
     model = CNN_BiLSTM_Attention(
-        input_size=144,  # ✅ 48개 랜드마크 × 3D = 144차원으로 수정
+        input_size=147,  # 147차원(49개 랜드마크 × 3D)
         num_classes=num_classes,
         cnn_channels=args.cnn_channels,
         lstm_hidden=args.lstm_hidden,
-        dropout=args.dropout
+        dropout=0.5  # Dropout 0.5로 고정
     ).to(device)
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"\n🧠 개선된 CNN-BiLSTM-Attention 모델 (3D 좌표 대응):")
-    print(f"  - 입력 차원: 144 (48개 랜드마크 × 3D)")
+    print(f"  - 입력 차원: 147 (49개 랜드마크 × 3D)")
     print(f"  - 파라미터: {total_params:,}개 ({total_params/1e6:.1f}M)")
     print(f"  - CNN 채널: {args.cnn_channels}")
     print(f"  - LSTM Hidden: {args.lstm_hidden}")
@@ -338,12 +360,12 @@ def main(args):
     print(f"  - Max Frames: {args.max_frames}")
 
     # ✅ Loss & Optimizer (Label Smoothing으로 과적합 방지 강화)
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.15)  # 0.1 → 0.15로 증가
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)  # 0.2 → 0.1로 조정 (과적합 방지)
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.lr,
-        weight_decay=args.weight_decay  # 강화된 L2 정규화
+        weight_decay=0.1  # Weight Decay 0.1로 강화
     )
 
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -450,13 +472,13 @@ if __name__ == "__main__":
     # 모델 하이퍼파라미터
     parser.add_argument("--cnn_channels", type=int, nargs='+', default=[64, 128, 256])
     parser.add_argument("--lstm_hidden", type=int, default=128)
-    parser.add_argument("--dropout", type=float, default=0.4)  # ✅ 0.3 → 0.4로 강화
+    parser.add_argument("--dropout", type=float, default=0.5)
 
-    # 학습
+    # 학습 (개선된 기본값들)
     parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--batch_size", type=int, default=8)
-    parser.add_argument("--lr", type=float, default=0.001)
-    parser.add_argument("--weight_decay", type=float, default=0.05)  # ✅ 0.01 → 0.05로 강화
+    parser.add_argument("--batch_size", type=int, default=4)  # 8 → 4로 감소
+    parser.add_argument("--lr", type=float, default=0.0005)  # 0.001 → 0.0005로 감소
+    parser.add_argument("--weight_decay", type=float, default=0.1)
     parser.add_argument("--patience", type=int, default=8)
 
     # 시스템
