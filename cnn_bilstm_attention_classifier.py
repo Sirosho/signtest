@@ -117,6 +117,24 @@ class SignDataset(Dataset):
         return keypoints
 
 
+class PositionalEncoding(nn.Module):
+    """Sinusoidal Positional Encoding (batch_first)"""
+    def __init__(self, d_model, max_len=500):
+        super().__init__()
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-np.log(10000.0) / d_model))
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        pe = pe.unsqueeze(0)  # (1, max_len, d_model)
+        self.register_buffer('pe', pe)
+
+    def forward(self, x):
+        # x: (batch, seq_len, d_model)
+        seq_len = x.size(1)
+        return x + self.pe[:, :seq_len]
+
+
 class CNN_BiLSTM_Attention(nn.Module):
     """간소화된 CNN-BiLSTM-Attention 모델 (동작 변화점 탐지 통합)"""
 
@@ -181,6 +199,9 @@ class CNN_BiLSTM_Attention(nn.Module):
             nn.Sigmoid()
         )
 
+        # Positional Encoding 추가 (LSTM 출력 차원과 동일)
+        self.pos_encoding = PositionalEncoding(d_model=lstm_hidden * 2, max_len=500)
+
     def forward(self, x):
         batch_size, seq_len, features = x.size()
 
@@ -195,6 +216,9 @@ class CNN_BiLSTM_Attention(nn.Module):
         # 🔄 Bi-LSTM: 시간적 의존성 학습 (원래 버전으로 복구)
         lstm_out, _ = self.lstm(x_cnn)  # Final Hidden State 사용 안함
         lstm_out = self.layer_norm(lstm_out)
+
+        # Positional Encoding 추가
+        lstm_out = self.pos_encoding(lstm_out)
 
         # 🔍 동작 변화점 탐지 (LSTM 출력에서)
         change_scores = self.change_detector(lstm_out).squeeze(-1)  # (batch, seq_len)
@@ -410,6 +434,7 @@ def main(args):
             torch.save({
                 'epoch': epoch,
                 'model_state_dict': model.state_dict(),
+                'model': model,  # 전체 모델 객체도 함께 저장
                 'optimizer_state_dict': optimizer.state_dict(),
                 'val_acc': val_acc,
                 'label_encoder': label_encoder,

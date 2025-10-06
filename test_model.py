@@ -1,5 +1,5 @@
 # =============================================
-# CNN_BiLSTM_Attention 모델 테스트 스크립트
+# CNN-BiLSTM-Attention 모델 테스트 스크립트
 # =============================================
 # 기본 테스트:
 #   python test_model.py --model_path models/cnn_bilstm_attention_model.pth --test_dir test_videos
@@ -35,7 +35,6 @@ test_videos 디렉토리의 로컬 비디오로 수화 단어 예측
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -88,30 +87,42 @@ class CoordinateExtractor:
         # 학습 시와 동일한 Pose 인덱스
         self.pose_indices = [11, 12, 13, 14, 15, 16]  # 어깨, 팔꿈치, 손목
 
-    def extract_from_video(self, video_path: str) -> np.ndarray:
-        """비디오에서 좌표 추출 (학습 시와 동일한 방식)"""
-        cap = cv2.VideoCapture(str(video_path))
+    def _smooth_z_coordinates(self, z_sequence):
+        """Z축 좌표 이동평균(3프레임) 필터"""
+        if len(z_sequence) < 3:
+            return z_sequence
+        smoothed = []
+        for i in range(len(z_sequence)):
+            if i == 0 or i == len(z_sequence) - 1:
+                smoothed.append(z_sequence[i])
+            else:
+                avg = (z_sequence[i-1] + z_sequence[i] + z_sequence[i+1]) / 3
+                smoothed.append(avg)
+        return smoothed
 
+    def extract_from_video(self, video_path: str) -> np.ndarray:
+        """비디오에서 좌표 추출 (학습 시와 동일한 방식, Z축 평활화 포함)"""
+        cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise ValueError(f"비디오를 열 수 없습니다: {video_path}")
-
         frames_data = []
-
         while True:
             success, frame = cap.read()
             if not success:
                 break
-
             coords = self._process_frame(frame)
             if coords:
                 frames_data.append(coords)
-
         cap.release()
-
         if len(frames_data) == 0:
             raise ValueError("좌표를 추출할 수 없습니다")
-
-        return np.array(frames_data)
+        frames_data = np.array(frames_data)  # (frames, 49, 3)
+        # === Z축 평활화 적용 ===
+        for landmark_idx in range(frames_data.shape[1]):
+            z_seq = frames_data[:, landmark_idx, 2]
+            smoothed_z = self._smooth_z_coordinates(z_seq)
+            frames_data[:, landmark_idx, 2] = smoothed_z
+        return frames_data
 
     def _process_frame(self, frame: np.ndarray) -> list:
         """프레임 처리 (학습 시와 동일한 로직)"""
@@ -200,19 +211,31 @@ class CoordinateExtractor:
         return keypoints
 
 
-class CNN_BiLSTM_Attention(nn.Module):
-    """CNN-BiLSTM-Attention 모델 (학습 시와 동일)"""
-
-    def __init__(self, input_size=147, num_classes=7,
-                 cnn_channels=[64, 128, 256],
-                 lstm_hidden=128,
-                 dropout=0.5):
+class PositionalEncoding(nn.Module):
+    """Sinusoidal Positional Encoding (batch_first)"""
+    def __init__(self, d_model, max_len=500):
         super().__init__()
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-np.log(10000.0) / d_model))
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        pe = pe.unsqueeze(0)  # (1, max_len, d_model)
+        self.register_buffer('pe', pe)
 
-        # 1D-CNN Layers
+    def forward(self, x):
+        seq_len = x.size(1)
+        return x + self.pe[:, :seq_len]
+
+
+class CNN_BiLSTM_Attention(nn.Module):
+    """간소화된 CNN-BiLSTM-Attention 모델 (동작 변화점 탐지 통합)"""
+    def __init__(self, input_size=147, num_classes=7, cnn_channels=None, lstm_hidden=128, dropout=0.5):
+        if cnn_channels is None:
+            cnn_channels = [64, 128, 256]
+        super().__init__()
         self.conv_layers = nn.ModuleList()
         in_channels = input_size
-
         for out_channels in cnn_channels:
             self.conv_layers.append(nn.Sequential(
                 nn.Conv1d(in_channels, out_channels, kernel_size=3, padding=1),
@@ -221,8 +244,6 @@ class CNN_BiLSTM_Attention(nn.Module):
                 nn.Dropout(dropout * 0.5)
             ))
             in_channels = out_channels
-
-        # Bi-LSTM
         self.lstm = nn.LSTM(
             input_size=cnn_channels[-1],
             hidden_size=lstm_hidden,
@@ -231,18 +252,14 @@ class CNN_BiLSTM_Attention(nn.Module):
             bidirectional=True,
             dropout=dropout
         )
-
-        # Multi-Head Attention
         self.attention = nn.MultiheadAttention(
             embed_dim=lstm_hidden * 2,
             num_heads=8,
             dropout=dropout,
             batch_first=True
         )
-
-        # Classification Head (원래 버전으로 복구)
         self.classifier = nn.Sequential(
-            nn.Linear(lstm_hidden * 2, 256),  # 원래 크기로 복구
+            nn.Linear(lstm_hidden * 2, 256),
             nn.ReLU(),
             nn.Dropout(dropout),
             nn.Linear(256, 128),
@@ -250,11 +267,7 @@ class CNN_BiLSTM_Attention(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(128, num_classes)
         )
-
-        # Layer Normalization
         self.layer_norm = nn.LayerNorm(lstm_hidden * 2)
-
-        # 동작 변화점 가중치 학습
         self.temporal_weight = nn.Parameter(torch.tensor(0.1))
         self.change_detector = nn.Sequential(
             nn.Linear(lstm_hidden * 2, 64),
@@ -262,66 +275,38 @@ class CNN_BiLSTM_Attention(nn.Module):
             nn.Linear(64, 1),
             nn.Sigmoid()
         )
-
+        self.pos_encoding = PositionalEncoding(d_model=lstm_hidden * 2, max_len=500)
     def forward(self, x):
         batch_size, seq_len, features = x.size()
-
-        # 1D-CNN: 지역적 패턴 추출
         x_cnn = x.transpose(1, 2)
         for conv_layer in self.conv_layers:
             x_cnn = conv_layer(x_cnn)
         x_cnn = x_cnn.transpose(1, 2)
-
-        # Bi-LSTM: 시간적 의존성 학습 (원래 버전으로 복구)
-        lstm_out, _ = self.lstm(x_cnn)  # Final Hidden State 사용 안함
+        lstm_out, _ = self.lstm(x_cnn)
         lstm_out = self.layer_norm(lstm_out)
-
-        # 동작 변화점 탐지
+        lstm_out = self.pos_encoding(lstm_out)
         change_scores = self.change_detector(lstm_out).squeeze(-1)
-
-        # Multi-Head Attention with 동작 변화점 가중치
         attn_out, attn_weights = self.attention(lstm_out, lstm_out, lstm_out)
-
-        # 변화점 가중치 적용
         change_weights = change_scores.unsqueeze(-1) * self.temporal_weight
         weighted_attn = attn_out * (1 + change_weights)
-
-        # Global Average Pooling (원래 방식)
-        context_vector = weighted_attn.mean(dim=1)  # (batch, lstm_hidden*2)
-
-        # Classification (원래 방식으로 복구)
+        context_vector = weighted_attn.mean(dim=1)
         output = self.classifier(context_vector)
-
         return output, attn_weights.mean(dim=1), change_scores
 
 
 class SignLanguagePredictor:
-    """수화 예측기"""
+    """수화 예측기 (저장된 전체 모델 객체 직접 사용)"""
 
     def __init__(self, model_path: str, device: str = 'auto'):
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu') if device == 'auto' else torch.device(device)
-
-        # 모델 로드 (PyTorch 2.6+ 호환성)
         print(f"🔥 모델 로딩: {model_path}")
         checkpoint = torch.load(model_path, map_location=self.device, weights_only=False)
-
+        self.model = checkpoint['model']  # 전체 모델 객체 직접 사용
+        self.model = self.model.to(self.device)
+        self.model.eval()
         self.label_encoder = checkpoint['label_encoder']
         self.config = checkpoint['config']
-
-        # 모델 초기화
-        self.model = CNN_BiLSTM_Attention(
-            input_size=147,
-            num_classes=len(self.label_encoder.classes_),
-            cnn_channels=self.config['cnn_channels'],
-            lstm_hidden=self.config['lstm_hidden'],
-            dropout=0.5
-        ).to(self.device)
-
-        self.model.load_state_dict(checkpoint['model_state_dict'])
-        self.model.eval()
-
         self.max_frames = self.config['max_frames']
-
         print(f"✅ 모델 로드 완료!")
         print(f"  - Device: {self.device}")
         print(f"  - Classes: {list(self.label_encoder.classes_)}")
@@ -359,11 +344,10 @@ class SignLanguagePredictor:
 
             # 예측
             with torch.no_grad():
-                outputs, attention_weights, change_scores = self.model(input_tensor)
-                probabilities = F.softmax(outputs, dim=1)
+                outputs, _, _ = self.model(input_tensor)
+                probabilities = torch.softmax(outputs, dim=1)
                 predicted_class = torch.argmax(probabilities, dim=1).cpu().numpy()[0]
                 confidence = probabilities[0, predicted_class].cpu().numpy()
-
                 predicted_label = self.label_encoder.inverse_transform([predicted_class])[0]
 
             return {
@@ -373,9 +357,7 @@ class SignLanguagePredictor:
                 'predicted_label': predicted_label,
                 'confidence': float(confidence),
                 'all_probabilities': probabilities.cpu().numpy()[0].tolist(),
-                'extracted_frames': keypoints.shape[0],
-                'attention_weights': attention_weights.cpu().numpy() if attention_weights is not None else None,
-                'change_scores': change_scores.cpu().numpy() if change_scores is not None else None
+                'extracted_frames': keypoints.shape[0]
             }
 
         except Exception as e:
@@ -461,13 +443,9 @@ def main(args):
         results.append(result)
 
         # 실제 라벨 추출 (파일명에서)
-        # 예: "america1.mp4" → "america"
+        # 예: "무한_1.mp4" 또는 "무한.mp4" → "무한"
         video_name = video_path.stem
-        if any(char.isdigit() for char in video_name):
-            # 숫자 제거하여 실제 라벨 추출
-            actual_label = ''.join([c for c in video_name if not c.isdigit()])
-        else:
-            actual_label = video_name
+        actual_label = video_name.split('_')[0]
 
         # 한글-영어 매핑 (필요시)
         label_mapping = {
